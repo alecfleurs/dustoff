@@ -1,0 +1,1082 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="description" content="Dustoff: a C64-style helicopter rescue arcade game. Idea by Aleksandar Cvetković, built together by him and Claude (Anthropic).">
+<meta name="author" content="Aleksandar Cvetković and Claude (Anthropic)">
+<title>Dustoff</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;overscroll-behavior:none}
+canvas{display:block;position:fixed;left:0;top:0;image-rendering:pixelated;image-rendering:crisp-edges;touch-action:none}
+#safe{position:fixed;inset:0;pointer-events:none;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#rot{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:18px;background:#0000AA;color:#0088FF;font:bold 20px monospace;letter-spacing:2px;text-align:center;border:16px solid #0088FF;box-sizing:border-box}
+#rot b{font-size:56px;color:#EEEE77}
+@media (orientation:portrait){#rot{display:flex}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="safe"></div>
+<div id="rot"><b>&#8635;</b>ROTATE TO<br>LANDSCAPE</div>
+<script>
+'use strict';
+// ================= BASICS =================
+const $ = id => document.getElementById(id);
+const PAL = {k:'#000000',w:'#FFFFFF',r:'#880000',c:'#AAFFEE',p:'#CC44CC',e:'#00CC55',b:'#0000AA',y:'#EEEE77',
+  o:'#DD8855',n:'#664400',R:'#FF7777',G:'#333333',g:'#777777',E:'#AAFF66',B:'#0088FF',l:'#BBBBBB'};
+const RGB = {}; for (const k in PAL) { const h = PAL[k]; RGB[k] = [parseInt(h.slice(1,3),16),parseInt(h.slice(3,5),16),parseInt(h.slice(5,7),16)]; }
+const mk = (w,h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+const clamp = (v,a,b) => v < a ? a : v > b ? b : v;
+const rand = (a,b) => a + Math.random()*(b-a);
+const pad = (n,l) => String(Math.max(0,Math.floor(n))).padStart(l,'0');
+const LS = {
+  get(k,d){ try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch(e){ return d; } },
+  set(k,v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){} }
+};
+const cfg = Object.assign({diff:1, mute:false, seenHelp:false}, LS.get('docfg', {}));
+const saveCfg = () => LS.set('docfg', cfg);
+const getHi = d => LS.get('dohi_'+d, 0);
+const vib = ms => { try { navigator.vibrate && navigator.vibrate(ms); } catch(e){} };
+
+const APP_VERSION = '1.0', APP_DATE = 'DECEMBER 2026';
+const H = 200; let W = 400;
+const cv = $('c'), sx = cv.getContext('2d');
+const buf = mk(W,H); const ctx = buf.getContext('2d');
+let SAFE = {l:0,r:0,t:0,b:0};
+let T = 0, CX = 0;
+
+// ================= WORLD CONSTANTS =================
+const WORLD_W = 2640, GY = 180, HUD_H = 20, BORDER = 2200;
+const PAD_X1 = 2380, PAD_X2 = 2452, HANGAR_X = 2496, HANGAR_W = 84, HANGAR_H = 30, HANGAR_DOOR = 2506;
+const COMP_XS = [1860, 1420, 960, 500], COMP_W = 44, COMP_H = 24;
+const CAP = 16, VMAX = 105, VVMAX = 72, STICK_R = 20, BSPD = 280;
+const DIFFS = [
+  {n:'EASY',   lives:4, rate:0.7,  shell:80,  fireCd:3.0, mult:1,   per:10},
+  {n:'NORMAL', lives:3, rate:1.0,  shell:100, fireCd:2.4, mult:1.5, per:12},
+  {n:'HARD',   lives:3, rate:1.35, shell:122, fireCd:1.8, mult:2,   per:14},
+];
+
+// ================= FONT (original 5x7) =================
+const FONT_SRC = {
+A:'.###.|#...#|#...#|#####|#...#|#...#|#...#', B:'####.|#...#|#...#|####.|#...#|#...#|####.',
+C:'.###.|#...#|#....|#....|#....|#...#|.###.', D:'####.|#...#|#...#|#...#|#...#|#...#|####.',
+E:'#####|#....|#....|####.|#....|#....|#####', F:'#####|#....|#....|####.|#....|#....|#....',
+G:'.###.|#...#|#....|#.###|#...#|#...#|.####', H:'#...#|#...#|#...#|#####|#...#|#...#|#...#',
+I:'.###.|..#..|..#..|..#..|..#..|..#..|.###.', J:'..###|...#.|...#.|...#.|...#.|#..#.|.##..',
+K:'#...#|#..#.|#.#..|##...|#.#..|#..#.|#...#', L:'#....|#....|#....|#....|#....|#....|#####',
+M:'#...#|##.##|#.#.#|#.#.#|#...#|#...#|#...#', N:'#...#|#...#|##..#|#.#.#|#..##|#...#|#...#',
+O:'.###.|#...#|#...#|#...#|#...#|#...#|.###.', P:'####.|#...#|#...#|####.|#....|#....|#....',
+Q:'.###.|#...#|#...#|#...#|#.#.#|#..#.|.##.#', R:'####.|#...#|#...#|####.|#.#..|#..#.|#...#',
+S:'.####|#....|#....|.###.|....#|....#|####.', T:'#####|..#..|..#..|..#..|..#..|..#..|..#..',
+U:'#...#|#...#|#...#|#...#|#...#|#...#|.###.', V:'#...#|#...#|#...#|#...#|#...#|.#.#.|..#..',
+W:'#...#|#...#|#...#|#.#.#|#.#.#|#.#.#|.#.#.', X:'#...#|#...#|.#.#.|..#..|.#.#.|#...#|#...#',
+Y:'#...#|#...#|.#.#.|..#..|..#..|..#..|..#..', Z:'#####|....#|...#.|..#..|.#...|#....|#####',
+'0':'.###.|#...#|#..##|#.#.#|##..#|#...#|.###.', '1':'..#..|.##..|..#..|..#..|..#..|..#..|.###.',
+'2':'.###.|#...#|....#|...#.|..#..|.#...|#####', '3':'#####|...#.|..#..|...#.|....#|#...#|.###.',
+'4':'...#.|..##.|.#.#.|#..#.|#####|...#.|...#.', '5':'#####|#....|####.|....#|....#|#...#|.###.',
+'6':'..##.|.#...|#....|####.|#...#|#...#|.###.', '7':'#####|....#|...#.|..#..|.#...|.#...|.#...',
+'8':'.###.|#...#|#...#|.###.|#...#|#...#|.###.', '9':'.###.|#...#|#...#|.####|....#|...#.|.##..',
+' ':'.....|.....|.....|.....|.....|.....|.....', '.':'.....|.....|.....|.....|.....|.##..|.##..',
+',':'.....|.....|.....|.....|.##..|..#..|.#...', ':':'.....|.##..|.##..|.....|.##..|.##..|.....',
+'!':'..#..|..#..|..#..|..#..|..#..|.....|..#..', '?':'.###.|#...#|....#|...#.|..#..|.....|..#..',
+'-':'.....|.....|.....|.###.|.....|.....|.....', '/':'....#|...#.|...#.|..#..|.#...|.#...|#....',
+"'":'..#..|..#..|.#...|.....|.....|.....|.....', '+':'.....|..#..|..#..|#####|..#..|..#..|.....',
+'(':'...#.|..#..|.#...|.#...|.#...|..#..|...#.', ')':'.#...|..#..|...#.|...#.|...#.|..#..|.#...',
+'<':'...#.|..#..|.#...|#....|.#...|..#..|...#.', '>':'.#...|..#..|...#.|....#|...#.|..#..|.#...',
+'Ć':'...#.|.####|#....|#....|#....|#....|.####', '*':'.....|#.#.#|.###.|#####|.###.|#.#.#|.....', 'x':'.....|.....|#...#|.#.#.|..#..|.#.#.|#...#'
+};
+const GLY = {}; for (const k in FONT_SRC) GLY[k] = FONT_SRC[k].split('|');
+const tcache = new Map();
+function textImg(str, col, bold){
+  const key = str + '\u0001' + col + (bold ? 'b' : '');
+  let c = tcache.get(key); if (c) return c;
+  if (tcache.size > 500) tcache.clear();
+  const adv = bold ? 7 : 6;
+  c = mk(Math.max(1, str.length*adv), 7); const g = c.getContext('2d'); g.fillStyle = PAL[col] || col;
+  for (let i = 0; i < str.length; i++) {
+    const gl = GLY[str[i]]; if (!gl) continue;
+    for (let y = 0; y < 7; y++) for (let x = 0; x < 5; x++) if (gl[y][x] === '#') g.fillRect(i*adv + x, y, bold ? 2 : 1, 1);
+  }
+  tcache.set(key, c); return c;
+}
+const textW = (s, sc=1, b=false) => String(s).length*(b?7:6)*sc;
+function text(str, x, y, col='w', o={}){
+  str = String(str).toUpperCase();
+  const s = o.s || 1, b = !!o.b, img = textImg(str, col, b);
+  const w = img.width*s, h = 7*s;
+  const X = Math.round(o.al === 'c' ? x - w/2 : o.al === 'r' ? x - w : x), Y = Math.round(y);
+  if (o.sh !== false) ctx.drawImage(textImg(str,'k',b), X + s, Y + s, w, h);
+  ctx.drawImage(img, X, Y, w, h);
+  return w;
+}
+function rect(x,y,w,h,col){ ctx.fillStyle = PAL[col] || col; ctx.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h)); }
+function disc(cx,cy,r,col){ ctx.fillStyle = PAL[col]; cx = Math.round(cx); cy = Math.round(cy); r = Math.round(r);
+  for (let dy = -r; dy <= r; dy++) { const w = Math.floor(Math.sqrt(r*r - dy*dy + r*0.6)); ctx.fillRect(cx - w, cy + dy, 2*w + 1, 1); } }
+function ring(cx,cy,r,col){ ctx.fillStyle = PAL[col]; const n = Math.max(12, Math.round(r*7));
+  for (let i = 0; i < n; i++) { const a = i/n*Math.PI*2; ctx.fillRect(Math.round(cx + Math.cos(a)*r), Math.round(cy + Math.sin(a)*r), 1, 1); } }
+
+// ================= SPRITES (original pixel art) =================
+function sprite(rows, outline=true){
+  const h = rows.length, w = Math.max(...rows.map(r => r.length)), o = outline ? 1 : 0;
+  const c = mk(w + 2*o, h + 2*o), g = c.getContext('2d');
+  if (o) { g.fillStyle = '#000';
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const ch = rows[y][x]; if (ch && ch !== '.') { g.fillRect(x, y+1, 3, 1); g.fillRect(x+1, y, 1, 3); } } }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const ch = rows[y][x]; if (ch && ch !== '.') { g.fillStyle = PAL[ch]; g.fillRect(x+o, y+o, 1, 1); } }
+  const f = mk(c.width, c.height), fg = f.getContext('2d'); fg.translate(c.width, 0); fg.scale(-1, 1); fg.drawImage(c, 0, 0);
+  return {c, f, w: c.width, h: c.height};
+}
+function shear(rows, slope){
+  const h = rows.length, w = rows[0].length, cm = (w-1)/2, sh = []; let mx = 0;
+  for (let x = 0; x < w; x++) { const s = Math.round((x - cm)*slope); sh.push(s); mx = Math.max(mx, Math.abs(s)); }
+  const out = []; for (let y = 0; y < h + 2*mx; y++) out.push(new Array(w).fill('.'));
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const ch = rows[y][x]; if (ch !== '.') out[y + mx + sh[x]][x] = ch; }
+  return {rows: out.map(r => r.join('')), pad: mx};
+}
+const recolor = (rows, map) => rows.map(r => r.split('').map(ch => map[ch] || ch).join(''));
+const CH_ROWS = [
+'...........gg...........',
+'........lllllllcc.......',
+'ll.....lllllllllccc.....',
+'lll...llllllllllcccc....',
+'llllllloooooooooooooo...',
+'ll....lllllllllllllll...',
+'.......lllllllllllll....',
+'........g.......g.......',
+'......gggggggggggggg....'];
+const CHF_ROWS = [
+'..............',
+'......gg......',
+'...cccccccc...',
+'..cccccccccc..',
+'..llllllllll..',
+'..oooooooooo..',
+'...llllllll...',
+'....g....g....',
+'..gggg..gggg..'];
+const TANK_A = [
+'......gggggg..........',
+'.....gllllllg.........',
+'..gggggggggggggggggg..',
+'.gllllllllllllllllllg.',
+'GGGGGGGGGGGGGGGGGGGGGG',
+'GkGGkGGkGGkGGkGGkGGkGG',
+'.GGGGGGGGGGGGGGGGGGGG.'];
+const TANK_B = TANK_A.slice(0,5).concat(['GGkGGkGGkGGkGGkGGkGGkG', '.GGGGGGGGGGGGGGGGGGGG.']);
+const JET_ROWS = [
+'p...................',
+'pp..................',
+'ppp........ccc......',
+'pplllllllllllllllp..',
+'pppppppppppppppppppp',
+'...pppppppp.........'];
+const DRONE_A = ['...R...','..rrr..','.rrRrr.','RrRwRrR','.rrRrr.','..rrr..','...R...'];
+const DRONE_B = recolor(DRONE_A, {w:'y'});
+const MAN = {
+  a: ['.ooo.','.ooo.','wwwww','.www.','.www.','.B.B.','.B.B.','B...B'],
+  b: ['.ooo.','.ooo.','wwwww','.www.','.www.','.B.B.','.B.B.','.B.B.'],
+  wa:['w...w','wooow','wooow','.www.','.www.','.B.B.','.B.B.','.B.B.'],
+  wb:['.....','.ooo.','.ooo.','wwwww','.www.','.B.B.','.B.B.','.B.B.']
+};
+const SP = {};
+function buildSprites(){
+  SP.ch = [];
+  for (let lv = -2; lv <= 2; lv++) { const s = shear(CH_ROWS, lv*0.1), sp = sprite(s.rows); sp.ay = s.pad + CH_ROWS.length + 1; SP.ch.push(sp); }
+  SP.chF = sprite(CHF_ROWS); SP.chF.ay = CHF_ROWS.length + 1;
+  SP.tank = [sprite(TANK_A), sprite(TANK_B)];
+  SP.wreck = sprite(recolor(TANK_A, {l:'G', g:'k', G:'G'}));
+  SP.jet = sprite(JET_ROWS);
+  SP.drone = [sprite(DRONE_A), sprite(DRONE_B)];
+  SP.man = {}; for (const k in MAN) SP.man[k] = sprite(MAN[k]);
+}
+function drawSpr(s, x, bottom, flip){ ctx.drawImage(flip ? s.f : s.c, Math.round(x - s.w/2), Math.round(bottom - s.h + 1)); }
+
+// ================= BACKGROUNDS =================
+const BAYER = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+const SKIES = [
+  {name:'DAY',   sky:['b','B','B','c'],     far:'p', snow:'l', near:'e', nearHi:'E', grass:'E', soil:'n', peb:'o', stars:false},
+  {name:'DUSK',  sky:['b','p','R','o','y'], far:'G', snow:null, near:'k', nearHi:'G', grass:'e', soil:'n', peb:'G', stars:false},
+  {name:'NIGHT', sky:['k','k','b','b'],     far:'G', snow:'g', near:'k', nearHi:'b', grass:'e', soil:'n', peb:'k', stars:true}
+];
+let skyC, farC, nearC, groundC, bgFor = '';
+let seed = 1;
+const srand = () => (seed = (seed*1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+function imgCanvas(w, h, fn){
+  const c = mk(w, h), g = c.getContext('2d'), id = g.createImageData(w, h), d = id.data;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const k = fn(x, y); if (!k) continue; const p = (y*w + x)*4, rgb = RGB[k]; d[p] = rgb[0]; d[p+1] = rgb[1]; d[p+2] = rgb[2]; d[p+3] = 255; }
+  g.putImageData(id, 0, 0); return c;
+}
+function ridge(Tw, base, comps){ const h = new Float32Array(Tw);
+  for (let x = 0; x < Tw; x++) { let v = base; for (const [k,a,ph] of comps) v += a*Math.sin(2*Math.PI*k*x/Tw + ph); h[x] = Math.round(v); } return h; }
+function buildBG(si){
+  const key = si + '/' + W; if (key === bgFor) return; bgFor = key;
+  const S = SKIES[si], n = S.sky.length;
+  seed = 777 + si;
+  const stars = new Set(); if (S.stars) for (let i = 0; i < W*0.25; i++) stars.add(Math.floor(srand()*W) + ',' + Math.floor(HUD_H + srand()*(GY - HUD_H - 40)));
+  skyC = imgCanvas(W, GY, (x, y) => {
+    if (stars.has(x + ',' + y)) return srand() < 0.3 ? 'g' : 'w';
+    let f = clamp((y - HUD_H)/(GY - HUD_H - 10), 0, 1)*(n - 1), i = Math.min(n - 2, Math.floor(f)), fr = f - i;
+    fr = clamp((fr - 0.5)*2.4 + 0.5, 0, 1);
+    return fr > (BAYER[y&3][x&3] + 0.5)/16 ? S.sky[i+1] : S.sky[i];
+  });
+  const fh = ridge(640, 48, [[2,14,0.3],[5,9,1.7],[13,4,0.9],[29,2,2.2]]);
+  farC = imgCanvas(640, GY, (x, y) => { const top = GY - fh[x]; if (y < top) return null;
+    if (S.snow && fh[x] > 58 && y < top + 3 + ((x*7)%3)) return S.snow; return S.far; });
+  const nh = ridge(480, 20, [[3,8,0.5],[7,5,2.1],[17,2,1.1],[31,1,0.4]]);
+  nearC = imgCanvas(480, GY, (x, y) => { const top = GY - nh[x]; if (y < top) return null;
+    if (y === top) return S.nearHi; if (y < top + 3 && ((x + y) & 1)) return S.nearHi; return S.near; });
+  seed = 4242;
+  const peb = new Uint8Array(WORLD_W*(H - GY)); for (let i = 0; i < peb.length; i++) peb[i] = srand() < 0.05 ? 1 : 0;
+  groundC = imgCanvas(WORLD_W, H - GY, (x, y) => { if (y === 0) return S.grass; if (y === 1) return (x & 1) ? S.grass : S.soil;
+    if (y === 2 && (x % 7 === 0)) return S.grass; return peb[y*WORLD_W + x] ? S.peb : S.soil; });
+}
+
+// ================= AUDIO (SID-ish) =================
+let AC = null, master = null, rotorG = null, lfo = null, noiseBuf = null, lastGun = 0;
+function initAudio(){
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = cfg.mute ? 0 : 0.5; master.connect(AC.destination);
+    noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate); const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+    const src = AC.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380;
+    const chop = AC.createGain(); chop.gain.value = 0.5;
+    lfo = AC.createOscillator(); lfo.type = 'square'; lfo.frequency.value = 12;
+    const lg = AC.createGain(); lg.gain.value = 0.5; lfo.connect(lg).connect(chop.gain);
+    rotorG = AC.createGain(); rotorG.gain.value = 0;
+    src.connect(lp).connect(chop).connect(rotorG).connect(master); src.start(); lfo.start();
+  } catch(e) { AC = null; }
+}
+function setMute(m){ cfg.mute = m; saveCfg(); if (master) master.gain.setTargetAtTime(m ? 0 : 0.5, AC.currentTime, 0.02); }
+function tone(type, f0, f1, dur, vol, delay=0){
+  if (!AC || cfg.mute) return; const t = AC.currentTime + delay;
+  const o = AC.createOscillator(), g = AC.createGain(); o.type = type;
+  o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(master); o.start(t); o.stop(t + dur + 0.03);
+}
+function noise(dur, vol, f0, f1, delay=0){
+  if (!AC || cfg.mute) return; const t = AC.currentTime + delay;
+  const s = AC.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+  const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(Math.max(40, f1), t + dur);
+  const g = AC.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f).connect(g).connect(master); s.start(t, Math.random()*0.5); s.stop(t + dur + 0.03);
+}
+const SFX = {
+  gun(){ if (T - lastGun < 0.09) return; lastGun = T; tone('square', 1100, 260, 0.06, 0.06); },
+  bomb(){ tone('triangle', 1400, 380, 0.55, 0.07); },
+  boom(){ noise(0.5, 0.45, 1600, 80); },
+  big(){ noise(1.3, 0.7, 1200, 40); tone('square', 120, 30, 0.6, 0.12); },
+  shell(){ tone('sawtooth', 320, 110, 0.14, 0.05); },
+  missile(){ noise(0.45, 0.12, 4000, 600); },
+  hit(){ tone('square', 220, 110, 0.05, 0.06); },
+  board(){ tone('square', 660, 990, 0.06, 0.06); },
+  saved(){ tone('square', 784, 784, 0.05, 0.06); tone('square', 1046, 1046, 0.07, 0.06, 0.06); },
+  thump(){ tone('sine', 140, 50, 0.16, 0.3); },
+  click(){ tone('square', 1500, 1500, 0.03, 0.05); },
+  scream(){ tone('square', 900, 400, 0.18, 0.04); },
+  jingle(){ [523,659,784,1046].forEach((f,i) => tone('square', f, f, 0.1, 0.06, i*0.1)); },
+  sad(){ [392,330,262,196].forEach((f,i) => tone('triangle', f, f, 0.22, 0.09, i*0.2)); }
+};
+function setRotor(level, rate){
+  if (!AC || !rotorG) return;
+  rotorG.gain.setTargetAtTime(level*0.32, AC.currentTime, 0.12);
+  lfo.frequency.setTargetAtTime(rate, AC.currentTime, 0.2);
+}
+
+// ================= STATE =================
+let state = 'title';   // title | play | paused | over
+let G = null, BTN = [];
+const L = {};
+let installEvt = null;
+
+function newGame(){
+  const D = DIFFS[cfg.diff];
+  G = {D, diff: cfg.diff, lives: D.lives, score: 0, savedAll: 0, lostAll: 0, sortie: 0, hints: {}, newHi: false, overT: 0};
+  startSortie(1);
+  state = 'play';
+}
+function startSortie(n){
+  const D = G.D;
+  Object.assign(G, {sortie: n, saved: 0, lost: 0, aboard: 0, opened: 0, trips: 0, t: 0, phase: 'play', endT: 0, bonus: false,
+    total: COMP_XS.length*D.per, men: [], tanks: [], jets: [], drones: [], shots: [], bullets: [], bombs: [], parts: [], flashes: [], pops: [], msgs: [],
+    sp: {tank: 4, jet: 25, drone: 30}, skyI: (n - 1) % 3});
+  G.comps = COMP_XS.map(x => { seed = x; const rub = []; for (let i = 0; i < COMP_W; i++) rub.push(3 + Math.floor(srand()*9));
+    const cr = []; for (let i = 0; i < 14; i++) cr.push([Math.floor(srand()*COMP_W), Math.floor(srand()*(COMP_H - 4)) + 2]);
+    return {x, hp: 4, open: false, inside: D.per, relT: 0, rub, cr}; });
+  buildBG(G.skyI);
+  spawnChopper(true);
+  G.camX = clamp(G.ch.x - W*0.65, 0, WORLD_W - W);
+  msg('SORTIE ' + n + ' - ' + SKIES[G.skyI].name, 2.6, 'y');
+  if (n === 1) hint('start', 'FLY LEFT. SHOOT OR BOMB THE CAMPS');
+  SFX.jingle();
+}
+function spawnChopper(first){
+  G.ch = {x: (PAD_X1 + PAD_X2)/2, y: GY, vx: 0, vy: 0, face: -1, turnT: 0, landed: true, alive: true, inv: first ? 0 : 2.5,
+    rotor: 0, gunCd: 0, bombCd: 0, unT: 0, deadT: 0, lv: 0, unloading: false};
+}
+function msg(t, d=2, col='y'){ G.msgs.push({t, d, col}); if (G.msgs.length > 4) G.msgs.shift(); }
+function hint(k, t){ if (G.hints[k]) return; G.hints[k] = 1; msg(t, 3.2, 'c'); }
+function pop(x, y, t, col='y'){ G.pops.push({x, y, t, col, life: 1}); }
+function addScore(n, x, y){ const v = Math.round(n*G.D.mult); G.score += v; if (x != null) pop(x, y, '+' + v); }
+function parts(x, y, n, cols, sp=60, grav=120, life=0.8){
+  for (let i = 0; i < n; i++) { const a = Math.random()*Math.PI*2, s = Math.random()*sp;
+    G.parts.push({x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s - sp*0.3, life: life*rand(0.5,1.2), col: cols[Math.floor(Math.random()*cols.length)], grav, sz: Math.random() < 0.25 ? 2 : 1}); }
+}
+function smoke(x, y){ G.parts.push({x: x + rand(-2,2), y, vx: rand(-4,4) + 6, vy: rand(-14,-8), life: rand(1,2), col: Math.random() < 0.5 ? 'g' : 'G', grav: -2, sz: 2}); }
+function boomFx(x, y, big){
+  G.flashes.push({x, y, r: big ? 14 : 8, t: 0, d: big ? 0.45 : 0.3});
+  parts(x, y, big ? 60 : 22, ['y','o','R','w','r'], big ? 110 : 70, 140, big ? 1.2 : 0.7);
+  if (big) parts(x, y, 20, ['g','G','l'], 80, 160, 1.6);
+}
+
+// ================= HELPERS =================
+function floorAt(x){
+  for (const cp of G.comps) if (Math.abs(x - cp.x) < COMP_W/2 + 11) return cp.open ? GY - 10 : GY - COMP_H - 4;
+  if (x > HANGAR_X - 11 && x < HANGAR_X + HANGAR_W + 11) return GY - HANGAR_H;
+  return GY;
+}
+const atPad = c => c.x >= PAD_X1 - 4 && c.x <= PAD_X2 + 4;
+const aliveMen = () => G.men.filter(m => m.st !== 'dead');
+function killMan(m, why){
+  if (m.st === 'dead') return; m.st = 'dead'; G.lost++;
+  parts(m.x, GY - 4, 8, ['l','w','g'], 30, 80, 0.5); SFX.scream();
+}
+function crash(){
+  const c = G.ch; if (!c.alive) return;
+  c.alive = false; c.deadT = 3; G.lives--;
+  if (G.aboard > 0) { G.lost += G.aboard; msg(G.aboard + ' ABOARD LOST', 2.5, 'R'); G.aboard = 0; }
+  boomFx(c.x, c.y - 5, true); SFX.big(); vib([80,40,180]);
+  for (let i = 0; i < 6; i++) G.parts.push({x: c.x, y: c.y - 6, vx: rand(-70,70), vy: rand(-90,-30), life: 2, col: i < 2 ? 'w' : 'l', grav: 200, sz: 2});
+  for (const m of G.men) if (m.st === 'run') m.st = 'out';
+  msg(G.lives > 0 ? 'CHOPPER DOWN' : 'LAST CHOPPER DOWN', 2.5, 'R');
+}
+function openComp(cp){
+  if (cp.open) return; cp.open = true; cp.relT = 0.4; G.opened++;
+  boomFx(cp.x, GY - COMP_H/2, false); SFX.boom(); vib(40);
+  hint('open', 'LAND NEAR SURVIVORS TO LOAD');
+}
+function killTank(t){ t.dead = true; t.wreck = 8; boomFx(t.x, GY - 6, true); SFX.boom(); vib(30); addScore(50, t.x, GY - 20); }
+function killJet(j){ j.dead = true; boomFx(j.x, j.y, true); SFX.boom(); addScore(150, j.x, j.y - 8);
+  for (let i = 0; i < 5; i++) G.parts.push({x: j.x, y: j.y, vx: j.dir*rand(40,120), vy: rand(-40,10), life: 2, col: 'p', grav: 160, sz: 2}); }
+function killDrone(d){ d.dead = true; boomFx(d.x, d.y, false); SFX.boom(); addScore(40, d.x, d.y - 8); }
+function areaDamage(x, y, r, src){
+  for (const m of G.men) if (m.st !== 'dead' && Math.abs(m.x - x) < r && y > GY - r - 10) killMan(m);
+  if (src === 'p') {
+    for (const t of G.tanks) if (!t.dead && Math.abs(t.x - x) < r + 8 && y > GY - r - 10) killTank(t);
+    for (const cp of G.comps) if (!cp.open && Math.abs(cp.x - x) < COMP_W/2 + r*0.4 && y >= GY - COMP_H - r) openComp(cp);
+    for (const d of G.drones) if (!d.dead && Math.hypot(d.x - x, d.y - y) < r + 3) killDrone(d);
+  } else {
+    const c = G.ch; if (c.alive && c.inv <= 0 && Math.abs(c.x - x) < r + 8 && c.y > y - r - 6) crash();
+  }
+}
+
+// ================= UPDATE =================
+function update(dt){
+  G.t += dt;
+  updChopper(dt); updComps(dt); updMen(dt); updBullets(dt); updBombs(dt);
+  updTanks(dt); updJets(dt); updDrones(dt); updShots(dt); updFx(dt); updCam(dt);
+  if (G.phase === 'play') { spawnEnemies(dt); checkEnd(); }
+  else if (G.phase === 'end') { G.endT += dt; if (G.endT > 5 && G.ch.alive) startSortie(G.sortie + 1); }
+  const c = G.ch;
+  setRotor(c.alive ? (c.landed ? 0.55 : 1) : 0, c.landed ? 8 : 12 + Math.abs(c.vx)/VMAX*4);
+}
+function updChopper(dt){
+  const c = G.ch;
+  if (!c.alive) {
+    c.deadT -= dt;
+    if (c.deadT <= 0) { if (G.lives > 0) { spawnChopper(false); msg('NEW CHOPPER READY', 1.6, 'c'); } else gameOver(); }
+    return;
+  }
+  c.inv = Math.max(0, c.inv - dt); c.rotor += dt*(c.landed ? 14 : 26);
+  let jx = input.jx, jy = input.jy;
+  if (Math.abs(jx) > 0.3) { const f = Math.sign(jx); if (f !== c.face) { c.face = f; c.turnT = 0.14; } }
+  c.turnT = Math.max(0, c.turnT - dt);
+  if (c.landed) {
+    if (jy < -0.3) { c.landed = false; c.vy = -25; c.y -= 1; c.unloading = false; }
+    else { c.vx = 0; c.vy = 0; }
+  }
+  if (!c.landed) {
+    c.vx += (jx*VMAX - c.vx)*Math.min(1, dt*2.2);
+    c.vy += (jy*VVMAX - c.vy)*Math.min(1, dt*5);
+    c.x = clamp(c.x + c.vx*dt, 14, WORLD_W - 14);
+    c.y += c.vy*dt;
+    if (c.y < HUD_H + 16) { c.y = HUD_H + 16; c.vy = Math.max(0, c.vy); }
+    const fl = floorAt(c.x);
+    if (c.y >= fl) {
+      c.y = fl;
+      if (fl === GY && Math.abs(c.vx) < 45) touchDown();
+      else { c.vy = Math.min(0, c.vy); if (fl === GY) for (const m of G.men) if (m.st !== 'dead' && m.st !== 'exit' && Math.abs(m.x - c.x) < 9) killMan(m); }
+    }
+  }
+  const lvT = c.landed ? 0 : clamp(c.vx*c.face/VMAX*2, -2, 2);
+  c.lv += (lvT - c.lv)*Math.min(1, dt*8);
+  const lv = Math.round(c.lv);
+  c.gunCd -= dt; c.bombCd -= dt;
+  if (input.fire && c.gunCd <= 0 && c.turnT <= 0 && G.phase === 'play') {
+    c.gunCd = 0.13;
+    G.bullets.push({x: c.x + c.face*13, y: c.y - 4 + Math.round(8.5*lv*0.1), vx: c.face*BSPD + c.vx*0.5, vy: lv*0.1*BSPD*0.8, life: 0.75});
+    SFX.gun();
+  }
+  if (input.bomb && c.bombCd <= 0 && !c.landed && G.phase === 'play') {
+    c.bombCd = 0.55;
+    G.bombs.push({x: c.x, y: c.y - 1, vx: c.vx*0.8, vy: 25});
+    SFX.bomb();
+  }
+  if (c.landed && atPad(c)) {
+    if (G.aboard > 0) {
+      c.unloading = true; c.unT -= dt;
+      if (c.unT <= 0) { c.unT = 0.3; G.aboard--; G.men.push({x: c.x + 6, home: HANGAR_DOOR, st: 'exit', anim: 0, t: 0}); }
+    } else if (c.unloading) { c.unloading = false; G.trips++; hint('home', 'GOOD. GO BACK FOR MORE'); }
+  }
+}
+function touchDown(){
+  const c = G.ch; c.landed = true; c.vx = 0; c.vy = 0; c.unT = 0.4; SFX.thump();
+  for (const m of G.men) if (m.st !== 'dead' && m.st !== 'exit' && Math.abs(m.x - c.x) < 9) killMan(m);
+  parts(c.x - 10, GY - 1, 4, ['o','n'], 20, 40, 0.5); parts(c.x + 10, GY - 1, 4, ['o','n'], 20, 40, 0.5);
+}
+function updComps(dt){
+  for (const cp of G.comps) {
+    if (!cp.open) continue;
+    if (cp.inside > 0) { cp.relT -= dt;
+      if (cp.relT <= 0) { cp.relT = 0.17; cp.inside--; G.men.push({x: cp.x + rand(-5,5), home: cp.x + rand(-36,36), st: 'out', anim: 0, t: rand(0,1), wave: false, mv: 0, spd: rand(22,36)}); } }
+    if (Math.random() < dt*3) smoke(cp.x + rand(-12,12), GY - 10);
+  }
+}
+function updMen(dt){
+  const c = G.ch;
+  for (const m of G.men) {
+    if (m.st === 'dead') continue;
+    m.mv = 0;
+    if (m.st === 'exit') {
+      m.x += 22*dt; m.mv = 1; m.anim += dt*8;
+      if (m.x >= HANGAR_DOOR) { m.st = 'gone'; G.saved++; G.savedAll++; addScore(100, m.x, GY - 22); SFX.saved(); }
+      continue;
+    }
+    const dx = c.x - m.x;
+    const canBoard = c.alive && c.landed && !atPad(c) && G.aboard < CAP && Math.abs(dx) < 150 && G.phase === 'play';
+    if (canBoard) {
+      m.st = 'run'; m.wave = false;
+      m.x += Math.sign(dx)*(m.spd || 30)*dt; m.mv = 1; m.anim += dt*10;
+      if (Math.abs(c.x - m.x) < 3) {
+        m.st = 'gone'; G.aboard++; SFX.board();
+        hint('board', 'FLY THEM HOME TO THE PAD');
+        if (G.aboard === CAP) msg('FULL LOAD', 1.8, 'R');
+      }
+    } else {
+      m.st = 'out';
+      m.wave = c.alive && !c.landed && Math.abs(dx) < 120;
+      m.t -= dt;
+      if (m.t <= 0) { m.t = rand(1, 3); m.tx = Math.random() < 0.4 ? null : m.home + rand(-30,30); }
+      if (!m.wave && m.tx != null && Math.abs(m.tx - m.x) > 1) { m.x += Math.sign(m.tx - m.x)*12*dt; m.mv = 1; m.anim += dt*6; }
+    }
+  }
+  G.men = G.men.filter(m => m.st !== 'gone' && !(m.st === 'dead'));
+}
+function hitMan(x, y){ if (y < GY - 10) return null; for (const m of G.men) if (m.st !== 'dead' && Math.abs(m.x - x) < 3) return m; return null; }
+function updBullets(dt){
+  for (const b of G.bullets) {
+    b.x += b.vx*dt; b.y += b.vy*dt; b.life -= dt;
+    if (b.life <= 0) { b.dead = true; continue; }
+    if (b.y >= GY) { b.dead = true; parts(b.x, GY - 1, 3, ['o','n'], 20, 60, 0.3); continue; }
+    for (const cp of G.comps) if (!cp.open && Math.abs(b.x - cp.x) < COMP_W/2 && b.y > GY - COMP_H - 4) {
+      b.dead = true; cp.hp--; parts(b.x, b.y, 4, ['y','w','l'], 40, 80, 0.3); SFX.hit();
+      if (cp.hp <= 0) openComp(cp); break; }
+    if (b.dead) continue;
+    if (b.x > HANGAR_X && b.x < HANGAR_X + HANGAR_W && b.y > GY - HANGAR_H) { b.dead = true; parts(b.x, b.y, 3, ['y','w'], 30, 60, 0.3); continue; }
+    for (const t of G.tanks) if (!t.dead && Math.abs(b.x - t.x) < 11 && b.y > GY - 9) {
+      b.dead = true; t.hp--; parts(b.x, b.y, 4, ['y','w'], 40, 80, 0.3); SFX.hit(); if (t.hp <= 0) killTank(t); break; }
+    if (b.dead) continue;
+    for (const j of G.jets) if (!j.dead && Math.abs(b.x - j.x) < 10 && Math.abs(b.y - j.y) < 4) { b.dead = true; killJet(j); break; }
+    if (b.dead) continue;
+    for (const d of G.drones) if (!d.dead && Math.abs(b.x - d.x) < 5 && Math.abs(b.y - d.y) < 5) {
+      b.dead = true; d.hp--; SFX.hit(); parts(b.x, b.y, 3, ['y','w'], 30, 60, 0.3); if (d.hp <= 0) killDrone(d); break; }
+    if (b.dead) continue;
+    const m = hitMan(b.x, b.y); if (m) { b.dead = true; killMan(m); }
+  }
+  G.bullets = G.bullets.filter(b => !b.dead);
+}
+function updBombs(dt){
+  for (const b of G.bombs) {
+    b.vy += 260*dt; b.x += b.vx*dt; b.y += b.vy*dt;
+    let fl = GY;
+    for (const cp of G.comps) if (!cp.open && Math.abs(b.x - cp.x) < COMP_W/2 + 1) fl = GY - COMP_H - 4;
+    if (b.x > HANGAR_X && b.x < HANGAR_X + HANGAR_W) fl = GY - HANGAR_H;
+    let hitT = false; for (const t of G.tanks) if (!t.dead && Math.abs(b.x - t.x) < 11 && b.y > GY - 9) hitT = true;
+    if (b.y >= fl || hitT) { b.dead = true; boomFx(b.x, Math.min(b.y, fl) - 3, false); SFX.boom(); vib(25); areaDamage(b.x, Math.min(b.y, fl), 16, 'p'); }
+  }
+  G.bombs = G.bombs.filter(b => !b.dead);
+}
+function aimClamp(a, dx){ if (a > 0) a = dx >= 0 ? 0 : -Math.PI; return clamp(a, -Math.PI, 0); }
+function updTanks(dt){
+  const c = G.ch, D = G.D;
+  for (const t of G.tanks) {
+    if (t.dead) { t.wreck -= dt; if (Math.random() < dt*4) smoke(t.x, GY - 8); continue; }
+    const dx = c.alive ? c.x - t.x : 0;
+    let want = 0;
+    if (c.alive && G.phase === 'play') { if (Math.abs(dx) > 95) want = Math.sign(dx); else if (Math.abs(dx) < 30) want = -Math.sign(dx || 1)*0.6; }
+    const nx = clamp(t.x + want*t.spd*dt, 10, BORDER - 30);
+    if (nx !== t.x) { t.tr += dt*8; t.x = nx; }
+    if (c.alive) t.face = dx >= 0 ? 1 : -1;
+    const px = t.x - 2.5*t.face, py = GY - 7;
+    const aT = aimClamp(Math.atan2((c.y - 6) - py, c.x - px), c.x - px);
+    t.ang += (aT - t.ang)*Math.min(1, dt*3);
+    t.cd -= dt;
+    if (c.alive && c.inv <= 0 && G.phase === 'play' && t.cd <= 0 && Math.abs(dx) < 190 && c.x < BORDER) {
+      const dist = Math.hypot(c.x - px, c.y - py), tt = dist/D.shell;
+      const tx = c.x + c.vx*tt*0.7, ty = c.y - 5 + c.vy*tt*0.4;
+      const a = aimClamp(Math.atan2(ty - py, tx - px), tx - px);
+      G.shots.push({x: px + Math.cos(a)*9, y: py + Math.sin(a)*9, vx: Math.cos(a)*D.shell, vy: Math.sin(a)*D.shell, life: 3, k: 's'});
+      t.cd = D.fireCd*rand(0.8, 1.3); t.ang = a; SFX.shell();
+      parts(px + Math.cos(a)*9, py + Math.sin(a)*9, 3, ['y','w'], 20, 0, 0.2);
+    }
+  }
+  G.tanks = G.tanks.filter(t => !(t.dead && t.wreck <= 0));
+}
+function updJets(dt){
+  const c = G.ch, sp = 175*(0.9 + 0.1*G.D.rate);
+  for (const j of G.jets) {
+    if (j.dead) continue;
+    j.x += j.dir*sp*dt; j.cd -= dt;
+    if (Math.random() < dt*20) G.parts.push({x: j.x - j.dir*11, y: j.y + 1, vx: -j.dir*10, vy: 0, life: 0.3, col: Math.random() < 0.5 ? 'y' : 'o', grav: 0, sz: 1});
+    if (c.alive && G.phase === 'play') {
+      const dx = c.x - j.x, ahead = Math.sign(dx) === j.dir;
+      if (ahead) j.y += clamp((c.y - 16) - j.y, -1, 1)*22*dt;
+      if (ahead && j.fired < 2 && j.cd <= 0 && Math.abs(dx) < 150 && Math.abs(dx) > 45 && c.x < BORDER && c.inv <= 0) {
+        const tt = Math.abs(dx)/150, tx = c.x + c.vx*tt*0.5, ty = c.y - 5;
+        const a = Math.atan2(ty - j.y, tx - j.x);
+        G.shots.push({x: j.x + j.dir*8, y: j.y + 2, vx: Math.cos(a)*150, vy: Math.sin(a)*150, life: 3, k: 'm'});
+        j.fired++; j.cd = 0.45; SFX.missile();
+      }
+    }
+    j.y = clamp(j.y, HUD_H + 10, GY - 40);
+    if ((j.dir > 0 && j.x > G.camX + W + 70) || (j.dir < 0 && j.x < G.camX - 70)) {
+      j.passes++; if (j.passes >= 2) j.dead = true; else { j.dir *= -1; j.fired = 0; j.y = rand(HUD_H + 16, 95); }
+    }
+    if (c.alive && c.inv <= 0 && Math.abs(c.x - j.x) < 16 && Math.abs((c.y - 6) - j.y) < 7) { killJet(j); crash(); }
+  }
+  G.jets = G.jets.filter(j => !j.dead);
+}
+function updDrones(dt){
+  const c = G.ch;
+  for (const d of G.drones) {
+    if (d.dead) continue; d.t += dt;
+    const chase = c.alive && c.x < BORDER && G.phase === 'play';
+    const tx = chase ? c.x : d.x - 40, ty = chase ? c.y - 6 : d.y;
+    const dx = tx - d.x, dy = ty - d.y, dist = Math.hypot(dx, dy) || 1, sp = 24*Math.sqrt(G.D.rate) + G.sortie*2;
+    d.x += dx/dist*sp*dt; d.y += dy/dist*sp*dt + Math.sin(d.t*3)*10*dt;
+    d.x = Math.min(d.x, BORDER - 10); d.y = clamp(d.y, HUD_H + 8, GY - 10);
+    if (c.alive && c.inv <= 0 && Math.abs(c.x - d.x) < 13 && Math.abs((c.y - 5) - d.y) < 8) { killDrone(d); crash(); }
+  }
+  G.drones = G.drones.filter(d => !d.dead && d.x > -50);
+}
+function updShots(dt){
+  const c = G.ch;
+  for (const s of G.shots) {
+    s.x += s.vx*dt; s.y += s.vy*dt; s.life -= dt;
+    if (s.k === 'm' && Math.random() < dt*40) G.parts.push({x: s.x, y: s.y, vx: rand(-5,5), vy: rand(-5,5), life: 0.5, col: Math.random() < 0.5 ? 'l' : 'g', grav: -5, sz: 1});
+    if (s.life <= 0 || s.y < HUD_H) { s.dead = true; continue; }
+    if (c.alive && c.inv <= 0 && s.x > c.x - 11 && s.x < c.x + 11 && s.y > c.y - 10 && s.y < c.y + 1) { s.dead = true; crash(); continue; }
+    const m = hitMan(s.x, s.y); if (m) { s.dead = true; killMan(m); parts(s.x, s.y, 5, ['y','o'], 30, 60, 0.3); continue; }
+    const fl = floorAt(s.x) === GY - HANGAR_H && s.x > HANGAR_X ? GY - HANGAR_H : GY;
+    if (s.y >= fl) { s.dead = true; boomFx(s.x, s.y - 2, false); if (s.k === 'm') SFX.boom(); areaDamage(s.x, s.y, s.k === 'm' ? 9 : 6, 'e'); }
+  }
+  G.shots = G.shots.filter(s => !s.dead);
+}
+function updFx(dt){
+  for (const p of G.parts) { p.vy += p.grav*dt; p.x += p.vx*dt; p.y += p.vy*dt; p.life -= dt; if (p.y > GY + 6 && p.grav > 0) { p.y = GY + 6; p.vx *= 0.5; } }
+  G.parts = G.parts.filter(p => p.life > 0);
+  for (const f of G.flashes) f.t += dt; G.flashes = G.flashes.filter(f => f.t < f.d);
+  for (const p of G.pops) { p.life -= dt; p.y -= 14*dt; } G.pops = G.pops.filter(p => p.life > 0);
+  if (G.msgs.length) { G.msgs[0].d -= dt; if (G.msgs[0].d <= 0) G.msgs.shift(); }
+}
+function updCam(dt){
+  const c = G.ch;
+  const target = clamp(c.x - W/2 + c.face*W*0.16, 0, WORLD_W - W);
+  G.camX += (target - G.camX)*Math.min(1, dt*2.5);
+  G.camX = clamp(G.camX, 0, WORLD_W - W);
+}
+function spawnEnemies(dt){
+  const D = G.D, s = G.sortie, r = D.rate, c = G.ch;
+  if (!c.alive || !(G.opened > 0 || G.t > 14)) return;
+  G.sp.tank -= dt; G.sp.jet -= dt; G.sp.drone -= dt;
+  if (G.sp.tank <= 0) {
+    G.sp.tank = Math.max(3, (11 - s)/r)*rand(0.8, 1.2);
+    const maxT = clamp(Math.round((1 + s*0.8)*r), 1, 6);
+    if (G.tanks.filter(t => !t.dead).length < maxT) {
+      let x = G.camX - 30;
+      if (x < 10) x = G.camX + W + 30;
+      if (x < BORDER - 40) G.tanks.push({x, face: 1, hp: 3, cd: rand(1.5, 3), ang: -Math.PI/2, tr: 0, spd: 18 + 4*r + s, dead: false, wreck: 0});
+    }
+  }
+  if ((G.trips > 0 || G.t > 45) && G.sp.jet <= 0) {
+    G.sp.jet = Math.max(6, (19 - s*1.5)/r)*rand(0.8, 1.2);
+    if (G.jets.length < 1 + Math.floor(s/2)) { const dir = Math.random() < 0.5 ? 1 : -1;
+      G.jets.push({x: dir > 0 ? G.camX - 40 : G.camX + W + 40, y: rand(HUD_H + 16, 95), dir, fired: 0, passes: 0, cd: 0}); }
+  }
+  if (s >= 2 && G.sp.drone <= 0) {
+    G.sp.drone = Math.max(7, (23 - s*2)/r)*rand(0.8, 1.2);
+    if (G.drones.length < s - 1) { let x = G.camX - 20; if (x < 0) x = G.camX + W + 20;
+      if (x < BORDER) G.drones.push({x, y: rand(40, 120), hp: 2, t: Math.random()*6}); }
+  }
+}
+function checkEnd(){
+  if (G.saved + G.lost < G.total || !G.ch.alive) return;
+  G.phase = 'end'; G.endT = 0;
+  G.lostAll += G.lost;
+  if (G.lost === 0) { G.bonus = true; G.lives = Math.min(6, G.lives + 1); addScore(1000); }
+  for (const t of G.tanks) if (!t.dead) { boomFx(t.x, GY - 6, false); t.dead = true; t.wreck = 3; }
+  for (const j of G.jets) { boomFx(j.x, j.y, false); } G.jets = [];
+  for (const d of G.drones) boomFx(d.x, d.y, false); G.drones = []; G.shots = [];
+  SFX.jingle(); saveHi();
+}
+function saveHi(){ if (G.score > getHi(G.diff)) { LS.set('dohi_' + G.diff, G.score); G.newHi = true; } }
+function gameOver(){
+  if (state !== 'play') return;
+  if (G.phase === 'play') G.lostAll += G.lost;
+  G.phase = 'over'; saveHi(); state = 'over'; G.overT = 0; SFX.sad(); setRotor(0, 8);
+}
+
+// ================= RENDER WORLD =================
+function renderWorld(){
+  CX = Math.round(G.camX);
+  ctx.drawImage(skyC, 0, 0);
+  const fo = -Math.round(G.camX*0.15) % 640; for (let x = fo; x < W; x += 640) ctx.drawImage(farC, x, 0);
+  const no = -Math.round(G.camX*0.4) % 480; for (let x = no; x < W; x += 480) ctx.drawImage(nearC, x, 0);
+  ctx.drawImage(groundC, CX, 0, W, H - GY, 0, GY, W, H - GY);
+  drawBase();
+  for (const cp of G.comps) drawComp(cp);
+  for (const t of G.tanks) drawTank(t);
+  for (const m of G.men) drawMan(m);
+  for (const b of G.bombs) { rect(b.x - CX - 1, b.y - 2, 3, 4, 'k'); rect(b.x - CX, b.y - 1, 1, 2, 'l'); }
+  for (const b of G.bullets) rect(b.x - CX - 1, b.y, 3, 1, 'y');
+  for (const s of G.shots) { if (s.k === 'm') { rect(s.x - CX - 1, s.y, 3, 1, 'w'); rect(s.x - CX + Math.sign(s.vx), s.y, 1, 1, 'R'); }
+    else { rect(s.x - CX - 1, s.y - 1, 2, 2, (T*20|0)%2 ? 'R' : 'y'); } }
+  for (const d of G.drones) drawSpr(SP.drone[(T*6|0)%2], d.x - CX, d.y + 4, false);
+  for (const j of G.jets) drawSpr(SP.jet, j.x - CX, j.y + 4, j.dir < 0);
+  if (G.ch.alive) drawChopper(G.ch, G.ch.x - CX, G.ch.y);
+  for (const p of G.parts) { ctx.fillStyle = PAL[p.col]; ctx.fillRect(Math.round(p.x - CX), Math.round(p.y), p.sz, p.sz); }
+  for (const f of G.flashes) { const k = f.t/f.d, r = Math.max(1, Math.round(f.r*(0.4 + k)));
+    disc(f.x - CX, f.y, r, k < 0.3 ? 'w' : k < 0.6 ? 'y' : 'o'); if (k > 0.4) disc(f.x - CX, f.y, Math.round(r*0.5), 'R'); }
+  for (const p of G.pops) text(p.t, p.x - CX, p.y, p.col, {al: 'c'});
+}
+function drawChopper(c, x, y){
+  if (c.inv > 0 && (T*12|0)%2) return;
+  x = Math.round(x); y = Math.round(y);
+  const rf = Math.floor(c.rotor)%3;
+  if (c.turnT > 0) {
+    const s = SP.chF; ctx.drawImage(s.c, x - (s.w>>1), y - s.ay);
+    const len = [13, 9, 4][rf]; rect(x - len, y - 11, len*2 + 1, 1, 'w');
+    return;
+  }
+  const lv = Math.round(clamp(c.lv, -2, 2)), s = SP.ch[lv + 2];
+  ctx.drawImage(c.face > 0 ? s.c : s.f, x - (s.w>>1), y - s.ay);
+  const slope = lv*0.1*c.face, len = [13, 8, 3][rf];
+  ctx.fillStyle = PAL.w;
+  for (let i = -len; i <= len; i++) ctx.fillRect(x + i, y - 12 + Math.round(i*slope), 1, 1);
+  rect(x, y - 11, 1, 1, 'g');
+  const tx = x - c.face*12, ty = y - 8 + Math.round(-12*lv*0.1);
+  if (Math.floor(c.rotor*2)%2) rect(tx, ty - 1, 1, 3, 'l'); else rect(tx - 1, ty, 3, 1, 'l');
+}
+function drawTank(t){
+  const x = t.x - CX; if (x < -30 || x > W + 30) return;
+  if (t.dead) { drawSpr(SP.wreck, x, GY, t.face < 0); return; }
+  drawSpr(SP.tank[Math.floor(t.tr)%2], x, GY, t.face < 0);
+  const px = Math.round(x - 2.5*t.face), py = GY - 7, ca = Math.cos(t.ang), sa = Math.sin(t.ang);
+  for (let k = 3; k <= 9; k++) rect(px + ca*k, py + sa*k + 1, 1, 1, 'k');
+  for (let k = 3; k <= 9; k++) rect(px + ca*k, py + sa*k, 1, 1, 'l');
+}
+function drawMan(m){
+  const x = m.x - CX; if (x < -6 || x > W + 6) return;
+  let s;
+  if (m.wave) s = (T*5 + m.home|0)%2 ? SP.man.wa : SP.man.wb;
+  else if (m.mv) s = Math.floor(m.anim)%2 ? SP.man.a : SP.man.b;
+  else s = SP.man.a;
+  drawSpr(s, x, GY + 1, false);
+}
+function drawComp(cp){
+  const x = Math.round(cp.x - COMP_W/2 - CX); if (x > W + 10 || x < -COMP_W - 10) return;
+  const top = GY - COMP_H;
+  if (!cp.open) {
+    rect(x - 3, top - 5, COMP_W + 6, COMP_H + 5, 'k');
+    rect(x, top, COMP_W, COMP_H, 'l');
+    rect(x, GY - 3, COMP_W, 3, 'g');
+    rect(x - 2, top - 4, COMP_W + 4, 3, 'r'); rect(x - 2, top - 4, COMP_W + 4, 1, 'R');
+    for (const wx of [4, COMP_W - 12]) { rect(x + wx, top + 5, 8, 6, 'G');
+      if (cp.inside > 0 && ((T*1.3 + wx)|0)%3) rect(x + wx + 3, top + 7, 2, 2, 'o');
+      for (let i = 1; i < 8; i += 2) rect(x + wx + i, top + 5, 1, 6, 'g'); }
+    rect(x + COMP_W/2 - 4, GY - 12, 8, 12, 'n'); rect(x + COMP_W/2 - 4, GY - 12, 8, 1, 'k'); rect(x + COMP_W/2 + 2, GY - 6, 1, 1, 'y');
+    for (let i = 0; i < (4 - cp.hp)*4; i++) { const [a, b] = cp.cr[i % cp.cr.length]; rect(x + a, top + b, 1, 2, 'k'); rect(x + a + 1, top + b + 1, 1, 1, 'G'); }
+  } else {
+    for (let i = 0; i < COMP_W; i++) { const h = cp.rub[i]; rect(x + i, GY - h, 1, h, i % 5 ? 'g' : 'G'); rect(x + i, GY - h, 1, 1, 'l'); }
+    rect(x - 2, GY - 2, COMP_W + 4, 2, 'G');
+  }
+}
+function drawBase(){
+  const bx = BORDER - CX;
+  if (bx > -40 && bx < W + 10) {
+    for (let i = 0; i <= 5; i++) rect(bx + i*6, GY - 13, 1, 13, 'g');
+    for (const yy of [GY - 12, GY - 8, GY - 4]) for (let i = 0; i < 30; i += 2) rect(bx + i, yy + (i % 4 ? 0 : 1), 1, 1, 'l');
+  }
+  const p1 = PAD_X1 - CX, p2 = PAD_X2 - CX;
+  if (p2 > -20 && p1 < W + 140) {
+    rect(p1, GY - 2, p2 - p1, 3, 'k'); rect(p1, GY - 2, p2 - p1, 1, 'l'); rect(p1, GY - 1, p2 - p1, 1, 'g');
+    const on = (T*2|0)%2;
+    rect(p1, GY - 3, 2, 1, on ? 'y' : 'o'); rect(p2 - 2, GY - 3, 2, 1, on ? 'o' : 'y');
+    for (let i = 8; i < p2 - p1 - 8; i += 8) rect(p1 + i, GY - 2, 4, 1, 'y');
+    const wx = p1 - 14; rect(wx, GY - 18, 1, 18, 'l');
+    const flap = G.ch.alive && !G.ch.landed && Math.abs(G.ch.x - PAD_X1) < 60 ? (T*10|0)%2 : (T*2|0)%2;
+    for (let i = 0; i < 7; i++) rect(wx + 1 + i, GY - 18 + (i > 3 && flap ? 1 : 0), 1, 2, i % 2 ? 'w' : 'o');
+    const fx = p2 + 14; rect(fx, GY - 30, 1, 30, 'l'); rect(fx - 1, GY - 31, 3, 1, 'y');
+    const fw = (T*3|0)%2;
+    for (let i = 0; i < 10; i++) { const off = fw ? (i % 4 < 2 ? 0 : 1) : (i % 4 < 2 ? 1 : 0);
+      rect(fx + 1 + i, GY - 30 + off, 1, 3, 'y'); rect(fx + 1 + i, GY - 27 + off, 1, 3, 'b'); }
+    rect(fx + 3, GY - 29 + (fw ? 0 : 1), 3, 1, 'w');
+  }
+  const hx = HANGAR_X - CX;
+  if (hx > -HANGAR_W - 4 && hx < W + 4) {
+    const top = GY - HANGAR_H;
+    rect(hx - 1, top - 1, HANGAR_W + 2, HANGAR_H + 1, 'k');
+    rect(hx, top + 6, HANGAR_W, HANGAR_H - 6, 'B');
+    for (let i = 0; i < 7; i++) { const ins = Math.round(7 - Math.sqrt(49 - (7 - i)*(7 - i))); rect(hx + ins, top + i, HANGAR_W - 2*ins, 1, i < 2 ? 'c' : 'b'); }
+    for (let i = 6; i < HANGAR_W; i += 6) rect(hx + i, top + 8, 1, HANGAR_H - 10, 'b');
+    rect(hx + 4, GY - 17, 18, 17, 'k'); rect(hx + 5, GY - 16, 16, 1, 'y');
+    for (let i = 0; i < 3; i++) rect(hx + 7 + i*5, GY - 12, 2, 2, (T*2 + i|0)%3 ? 'G' : 'y');
+    text('BASE', hx + 52, top + 11, 'w', {al: 'c', sh: false});
+  }
+}
+
+// ================= HUD & CONTROLS =================
+function layout(){
+  const l = Math.round(SAFE.l) + 4, r = W - Math.round(SAFE.r) - 4, b = H - Math.round(SAFE.b);
+  L.l = l; L.r = r;
+  L.pause = {x: r - 16, y: 2, w: 16, h: 16}; L.mute = {x: r - 36, y: 2, w: 16, h: 16};
+  L.fire = {x: r - 28, y: b - 44, r: 18}; L.bomb = {x: r - 70, y: b - 22, r: 14};
+  L.stick = {x: l + 36, y: b - 38};
+  const mmx = l + 80; L.mm = {x: mmx, y: 12, w: Math.max(60, L.mute.x - 8 - 6*9 - mmx), h: 6};
+}
+function iconBtn(b, kind){
+  rect(b.x, b.y, b.w, b.h, 'G'); rect(b.x, b.y, b.w, 1, 'g'); rect(b.x, b.y, 1, b.h, 'g');
+  const cx = b.x + 8, cy = b.y + 8;
+  if (kind === 'pause') { rect(cx - 3, cy - 4, 2, 8, 'w'); rect(cx + 1, cy - 4, 2, 8, 'w'); }
+  else { rect(cx - 5, cy - 2, 3, 4, 'w'); for (let i = 0; i < 4; i++) rect(cx - 2 + i, cy - 2 - i, 1, 4 + 2*i, 'w');
+    if (cfg.mute) { for (let i = 0; i < 5; i++) { rect(cx + 3 + i, cy - 2 + i, 1, 1, 'R'); rect(cx + 7 - i, cy - 2 + i, 1, 1, 'R'); } }
+    else { rect(cx + 4, cy - 1, 1, 3, 'w'); rect(cx + 6, cy - 3, 1, 7, 'w'); } }
+}
+function renderHUD(){
+  rect(0, 0, W, HUD_H, 'k'); rect(0, HUD_H, W, 1, 'b');
+  let x = L.l;
+  x += text('SAVED ', x, 3, 'l', {sh: false}); x += text(pad(G.saved, 2), x, 3, 'E', {sh: false});
+  x += text('  ABOARD ', x, 3, 'l', {sh: false}); x += text(pad(G.aboard, 2), x, 3, G.aboard >= CAP ? 'R' : G.aboard ? 'y' : 'w', {sh: false});
+  x += text('  LOST ', x, 3, 'l', {sh: false}); x += text(pad(G.lost, 2), x, 3, G.lost ? 'R' : 'w', {sh: false});
+  text('SC ' + pad(G.score, 6), L.l, 12, 'c', {sh: false});
+  const m = L.mm, sc = m.w/WORLD_W;
+  rect(m.x - 1, m.y - 1, m.w + 2, m.h + 2, 'G'); rect(m.x, m.y, m.w, m.h, 'k');
+  rect(m.x + G.camX*sc, m.y + m.h - 1, W*sc, 1, 'G');
+  rect(m.x + BORDER*sc, m.y, 1, m.h, 'g');
+  rect(m.x + PAD_X1*sc, m.y + m.h - 2, Math.max(2, (PAD_X2 - PAD_X1)*sc), 2, 'y');
+  rect(m.x + HANGAR_X*sc, m.y + 2, Math.max(2, HANGAR_W*sc), m.h - 2, 'B');
+  for (const cp of G.comps) rect(m.x + cp.x*sc - 2, m.y + 2, 4, m.h - 2, !cp.open ? 'r' : cp.inside ? 'R' : 'G');
+  for (const mm of G.men) if (mm.st !== 'dead') rect(m.x + mm.x*sc, m.y + m.h - 1, 1, 1, 'w');
+  for (const t of G.tanks) if (!t.dead) rect(m.x + t.x*sc, m.y + m.h - 2, 1, 2, 'p');
+  for (const j of G.jets) rect(m.x + j.x*sc, m.y + 1, 2, 1, 'p');
+  for (const d of G.drones) rect(m.x + d.x*sc, m.y + 2, 1, 1, 'R');
+  if (G.ch.alive && (T*4|0)%2) { const cy = m.y + Math.round((G.ch.y - HUD_H)/(GY - HUD_H)*(m.h - 2)); rect(m.x + G.ch.x*sc - 1, cy, 2, 2, 'c'); }
+  let lx = L.mute.x - 10;
+  for (let i = 0; i < Math.min(G.lives, 6); i++, lx -= 9) { rect(lx, 6, 7, 1, 'w'); rect(lx + 1, 8, 5, 3, 'l'); rect(lx + 5, 8, 2, 2, 'c'); rect(lx + 1, 12, 5, 1, 'g'); }
+  iconBtn(L.mute, 'mute'); iconBtn(L.pause, 'pause');
+  BTN.push({x: L.mute.x, y: 0, w: L.mute.w, h: 22, act: () => setMute(!cfg.mute)});
+  BTN.push({x: L.pause.x, y: 0, w: L.pause.w + 4, h: 22, act: () => pauseGame()});
+  if (G.msgs.length) { const mm = G.msgs[0]; if (mm.d > 0.4 || (T*8|0)%2) text(mm.t, W/2, HUD_H + 14, mm.col, {al: 'c', b: true}); }
+}
+function renderControls(){
+  const st = [...ptrs.values()].find(p => p.role === 'stick');
+  const ox = st ? st.ox : L.stick.x, oy = st ? st.oy : L.stick.y;
+  ctx.globalAlpha = st ? 0.7 : 0.3;
+  ring(ox, oy, STICK_R, 'w'); ring(ox, oy, STICK_R - 1, 'k');
+  disc(ox + input.jx*STICK_R*(st ? 1 : 0), oy + input.jy*STICK_R*(st ? 1 : 0), 6, 'l');
+  ctx.globalAlpha = 1;
+  const fP = [...ptrs.values()].some(p => p.role === 'fire') || keys.has('fire');
+  const bP = [...ptrs.values()].some(p => p.role === 'bomb') || keys.has('bomb');
+  ctx.globalAlpha = fP ? 0.75 : 0.4; disc(L.fire.x, L.fire.y, L.fire.r, fP ? 'y' : 'R'); ctx.globalAlpha = 0.8; ring(L.fire.x, L.fire.y, L.fire.r, 'w');
+  ctx.globalAlpha = 0.9; text('FIRE', L.fire.x, L.fire.y - 3, 'w', {al: 'c'});
+  ctx.globalAlpha = bP ? 0.75 : 0.4; disc(L.bomb.x, L.bomb.y, L.bomb.r, bP ? 'c' : 'B'); ctx.globalAlpha = 0.8; ring(L.bomb.x, L.bomb.y, L.bomb.r, 'w');
+  ctx.globalAlpha = 0.9; text('BOMB', L.bomb.x, L.bomb.y - 3, 'w', {al: 'c'});
+  ctx.globalAlpha = 1;
+}
+function button(x, y, w, h, label, act, o={}){
+  const sel = o.sel, col = o.col || 'B';
+  rect(x - 1, y - 1, w + 2, h + 2, 'k');
+  rect(x, y, w, h, sel ? col : 'b'); rect(x, y, w, 1, sel ? 'w' : 'B'); rect(x, y + h - 1, w, 1, 'k');
+  text(label, x + w/2, y + Math.round((h - 7)/2), sel ? 'k' : (o.tc || 'w'), {al: 'c', sh: !sel, b: o.b});
+  BTN.push({x, y, w, h, act});
+}
+function panel(y, h){ ctx.globalAlpha = 0.82; rect(0, y, W, h, 'b'); ctx.globalAlpha = 1; rect(0, y, W, 1, 'B'); rect(0, y + h - 1, W, 1, 'B'); }
+function renderOverlay(){
+  if (state === 'paused') {
+    panel(60, 84);
+    text('PAUSED', W/2, 70, 'y', {al: 'c', s: 2, b: true});
+    button(W/2 - 132, 104, 84, 18, 'RESUME', resumeGame, {sel: true, col: 'E'});
+    button(W/2 - 42, 104, 84, 18, 'HOW TO PLAY', () => openHelp('paused'), {tc: 'y'});
+    button(W/2 + 48, 104, 84, 18, 'QUIT', toTitle);
+    text('SORTIE ' + G.sortie + '   ' + G.D.n, W/2, 130, 'c', {al: 'c'});
+  } else if (G.phase === 'end') {
+    panel(52, 92);
+    text('SORTIE ' + G.sortie + ' COMPLETE', W/2, 62, 'y', {al: 'c', b: true, s: 1});
+    text('SAVED ' + G.saved + ' OF ' + G.total, W/2, 82, 'E', {al: 'c', s: 1});
+    text('LOST ' + G.lost, W/2, 94, G.lost ? 'R' : 'w', {al: 'c'});
+    if (G.bonus) text('PERFECT! BONUS CHOPPER +1000', W/2, 110, 'y', {al: 'c'});
+    if (G.endT > 1.5) text('NEXT SORTIE ' + Math.max(0, Math.ceil(5 - G.endT)), W/2, 128, 'c', {al: 'c'});
+  } else if (state === 'over') {
+    panel(40, 120);
+    text('GAME OVER', W/2, 50, 'R', {al: 'c', s: 2, b: true});
+    text('SURVIVORS SAVED ' + G.savedAll + '   LOST ' + G.lostAll, W/2, 74, 'w', {al: 'c'});
+    text('SCORE ' + G.score + '   SORTIE ' + G.sortie, W/2, 86, 'c', {al: 'c'});
+    if (G.newHi && (T*3|0)%2) text('NEW HIGH SCORE!', W/2, 100, 'y', {al: 'c', b: true});
+    else if (!G.newHi) text('HI ' + getHi(G.diff), W/2, 100, 'l', {al: 'c'});
+    if (G.overT > 1.2) { button(W/2 - 92, 120, 84, 18, 'AGAIN', () => { newGame(); }, {sel: true, col: 'E'}); button(W/2 + 8, 120, 84, 18, 'MENU', toTitle); }
+  }
+}
+
+// ================= TITLE =================
+let titleC = null;
+function titleImg(){
+  if (titleC) return titleC;
+  const src = textImg('DUSTOFF', 'w', true), c = mk(src.width*4, 28), g = c.getContext('2d');
+  g.imageSmoothingEnabled = false; g.drawImage(src, 0, 0, c.width, 28);
+  const gr = mk(c.width, 28), gg = gr.getContext('2d');
+  const rows = ['w','y','y','y','y','y','y','y','o','o','o','o','o','R','R','R','R','R','p','p','p','p','B','B','B','B','b','b'];
+  rows.forEach((col, y) => { gg.fillStyle = PAL[col]; gg.fillRect(0, y, c.width, 1); });
+  g.globalCompositeOperation = 'source-in'; g.drawImage(gr, 0, 0);
+  return (titleC = c);
+}
+const demoCh = {face: 1, turnT: 0, lv: 1.4, rotor: 0, inv: 0, landed: false};
+function rasterBg(alpha=0.72){
+  rect(0, 0, W, H, 'k');
+  const ramps = [['b','B','c','w','c','B','b'], ['r','R','y','w','y','R','r'], ['n','o','y','w','y','o','n'], ['p','R','w','R','p'], ['G','g','l','w','l','g','G'], ['e','E','w','E','e']];
+  for (let i = 0; i < ramps.length; i++) { const rp = ramps[i], yc = Math.round(100 + Math.sin(T*1.3 + i*0.9)*85);
+    for (let k = 0; k < rp.length; k++) rect(0, yc + k - (rp.length >> 1), W, 1, rp[k]); }
+  const pw = W - L.l - (W - L.r) - 20;
+  ctx.globalAlpha = alpha; rect(L.l + 10, 10, pw, H - 20, 'b'); ctx.globalAlpha = 1;
+  rect(L.l + 10, 10, pw, 1, 'B'); rect(L.l + 10, H - 11, pw, 1, 'B');
+}
+function renderTitle(){
+  rasterBg();
+  const ty = 18, ti = titleImg();
+  ctx.drawImage(textImg('DUSTOFF', 'k', true), Math.round(W/2 - ti.width/2) + 4, ty + 4, ti.width, ti.height);
+  ctx.drawImage(ti, Math.round(W/2 - ti.width/2), ty);
+  text('HELICOPTER RESCUE', W/2, 52, 'c', {al: 'c'});
+  demoCh.rotor = T*26; const dx = ((T*55) % (W + 80)) - 40;
+  drawChopper(demoCh, dx, 76 + Math.round(Math.sin(T*2)*2));
+  const bw = 60, gap = 6, bx = W/2 - (bw*3 + gap*2)/2;
+  DIFFS.forEach((d, i) => button(bx + i*(bw + gap), 86, bw, 14, d.n, () => { cfg.diff = i; saveCfg(); }, {sel: cfg.diff === i, col: 'y'}));
+  button(W/2 - 52, 108, 104, 20, 'LIFT OFF', startGame, {sel: true, col: 'E', b: true});
+  text('HI ' + pad(getHi(cfg.diff), 6), W/2, 133, 'l', {al: 'c'});
+  button(W/2 - 86, 145, 92, 14, 'HOW TO PLAY', () => openHelp('title'), {tc: 'y'});
+  button(W/2 + 12, 145, 74, 14, 'ABOUT', () => { state = 'about'; }, {tc: 'y'});
+  text('V' + APP_VERSION, L.r - 14, 14, 'B', {al: 'r', sh: false});
+  const by = H - Math.round(SAFE.b) - 30;
+  button(L.l + 16, by, 76, 14, document.fullscreenElement ? 'WINDOW' : 'FULL SCREEN', toggleFull);
+  button(W/2 - 34, by, 68, 14, cfg.mute ? 'SOUND OFF' : 'SOUND ON', () => setMute(!cfg.mute));
+  if (installEvt) button(L.r - 16 - 76, by, 76, 14, 'INSTALL APP', doInstall, {sel: true, col: 'c'});
+}
+
+// ================= HELP & ABOUT =================
+const HELP = [
+  {t: 'THE MISSION', it: [
+    ['chopper', 'Prisoners are held in four camps beyond the border fence. Fly left to reach them.'],
+    ['camp', 'Shoot a camp 4 times, or drop one bomb on it, to break it open.'],
+    ['man', 'Land near the survivors. They run to you and climb aboard, 16 at most.'],
+    ['pad', 'Fly them home and land on the base pad. They walk into the hangar: saved.']]},
+  {t: 'CONTROLS', it: [
+    ['stick', 'Left thumb: touch anywhere on the left half and drag to fly. The stick follows your thumb.'],
+    ['land', 'To land, slow down and sink to the ground. Push up to lift off.'],
+    ['fire', 'FIRE shoots ahead. Fly fast and the nose dips, so bullets angle down.'],
+    ['bomb', 'BOMB drops straight down, in the air only. Pause and sound are top right.']]},
+  {t: 'DANGER', it: [
+    ['tank', 'Tanks shell you from the ground. One bomb, or 3 hits from low altitude.'],
+    ['jet', 'Jets attack with missiles after your first trip home. One hit downs them.'],
+    ['drone', 'Drones hunt you from sortie 2 on. Two hits.'],
+    ['warn', 'One hit downs your chopper with everyone aboard. Bullets, bombs and skids hurt survivors too. Past the fence you are safe.']]},
+  {t: 'SCORING', it: [
+    ['man', 'Survivor saved 100. Tank 50. Jet 150. Drone 40.'],
+    ['star', 'Normal scores x1.5, Hard x2. A sortie with no losses earns +1000 and a bonus chopper.'],
+    ['map', 'Top map: red camps, white survivors, purple enemies, cyan you, yellow the pad.'],
+    ['sky', 'Every sortie is a new rescue: day, dusk, then night, with more enemies each time.']]}
+];
+let helpPage = 0, helpBack = 'title';
+function openHelp(back){ helpBack = back; helpPage = 0; state = 'help'; ptrs.clear(); }
+function closeHelp(){
+  cfg.seenHelp = true; saveCfg();
+  if (helpBack === 'start') { goFull(); newGame(); } else state = helpBack;
+}
+function wrap(str, max){
+  const out = []; let line = '';
+  for (const w of str.split(' ')) { if ((line + ' ' + w).trim().length > max) { out.push(line); line = w; } else line = (line + ' ' + w).trim(); }
+  if (line) out.push(line); return out;
+}
+const fakeCh = {face: 1, turnT: 0, lv: 0, rotor: 0, inv: 0, landed: true};
+function drawIcon(k, x, y){
+  fakeCh.rotor = T*26;
+  if (k === 'chopper') { fakeCh.lv = 1.4; drawChopper(fakeCh, x, y + 6); }
+  else if (k === 'land') { fakeCh.lv = 0; drawChopper(fakeCh, x, y + 6 + Math.round(Math.abs(Math.sin(T*2))*-4)); rect(x - 14, y + 7, 28, 1, 'E'); }
+  else if (k === 'camp') { rect(x - 11, y - 6, 22, 13, 'k'); rect(x - 10, y - 4, 20, 10, 'l'); rect(x - 11, y - 6, 22, 2, 'r'); rect(x - 7, y - 2, 4, 3, 'G'); rect(x + 3, y - 2, 4, 3, 'G'); rect(x - 2, y + 1, 4, 5, 'n'); }
+  else if (k === 'man') drawSpr((T*4|0)%2 ? SP.man.wa : SP.man.wb, x, y + 6, false);
+  else if (k === 'pad') { rect(x - 12, y + 4, 24, 3, 'k'); rect(x - 12, y + 4, 24, 1, 'l'); rect(x - 12, y + 3, 2, 1, 'y'); rect(x + 10, y + 3, 2, 1, 'y');
+    rect(x + 8, y - 8, 1, 12, 'l'); rect(x + 9, y - 8, 5, 2, 'y'); rect(x + 9, y - 6, 5, 2, 'b'); }
+  else if (k === 'stick') { ring(x, y, 9, 'w'); disc(x - 3 + Math.round(Math.sin(T*2)*3), y - 2, 4, 'l'); }
+  else if (k === 'fire') { disc(x, y, 8, 'R'); ring(x, y, 8, 'w'); }
+  else if (k === 'bomb') { disc(x, y, 8, 'B'); ring(x, y, 8, 'w'); }
+  else if (k === 'tank') drawSpr(SP.tank[(T*6|0)%2], x, y + 5, false);
+  else if (k === 'jet') drawSpr(SP.jet, x, y + 4, false);
+  else if (k === 'drone') drawSpr(SP.drone[(T*6|0)%2], x, y + 4, false);
+  else if (k === 'warn') text('!', x, y - 7, 'R', {al: 'c', s: 2, b: true});
+  else if (k === 'star') text('*', x, y - 7, 'y', {al: 'c', s: 2, b: true});
+  else if (k === 'map') { rect(x - 12, y - 3, 24, 7, 'G'); rect(x - 11, y - 2, 22, 5, 'k'); rect(x - 8, y, 2, 3, 'r'); rect(x - 2, y, 2, 3, 'r');
+    rect(x - 5, y + 2, 1, 1, 'w'); rect(x + 4, y - 1, 2, 1, 'p'); rect(x + 1, y - 1, 2, 2, 'c'); rect(x + 7, y + 1, 3, 2, 'y'); }
+  else if (k === 'sky') { rect(x - 12, y - 4, 7, 9, 'B'); rect(x - 4, y - 4, 7, 9, 'o'); rect(x + 4, y - 4, 7, 9, 'k'); rect(x + 6, y - 2, 1, 1, 'w'); rect(x + 9, y + 1, 1, 1, 'w'); }
+}
+function renderHelp(){
+  rasterBg(0.9);
+  const pg = HELP[helpPage], x0 = L.l + 16, tx = x0 + 34, max = Math.floor((L.r - 16 - tx)/6);
+  text('HOW TO PLAY', x0, 16, 'B', {sh: false});
+  text(pg.t, W/2, 15, 'y', {al: 'c', b: true});
+  text((helpPage + 1) + '/' + HELP.length, L.r - 16, 16, 'B', {al: 'r', sh: false});
+  let y = 30;
+  for (const [ic, str] of pg.it) {
+    const lines = wrap(str.toUpperCase(), max);
+    drawIcon(ic, x0 + 14, y + Math.min(lines.length, 3)*4.5);
+    lines.forEach((ln, i) => text(ln, tx, y + i*9, 'w', {sh: false}));
+    y += Math.max(lines.length*9, 18) + 5;
+  }
+  const by = H - Math.round(SAFE.b) - 30;
+  button(x0, by, 66, 14, helpPage ? 'BACK' : (helpBack === 'start' ? 'SKIP' : 'CLOSE'), () => { if (helpPage) helpPage--; else closeHelp(); });
+  const last = helpPage === HELP.length - 1;
+  button(L.r - 16 - 80, by, 80, 14, last ? (helpBack === 'start' ? 'LIFT OFF' : 'DONE') : 'NEXT',
+    () => { if (last) closeHelp(); else helpPage++; }, {sel: true, col: 'E'});
+  for (let i = 0; i < HELP.length; i++) rect(W/2 - HELP.length*5 + i*10, by + 5, 6, 4, i === helpPage ? 'y' : 'B');
+}
+function renderAbout(){
+  rasterBg(0.9);
+  const x0 = L.l + 16, max = Math.floor((L.r - 16 - x0)/6);
+  text('DUSTOFF', W/2, 16, 'y', {al: 'c', s: 2, b: true});
+  text('VERSION ' + APP_VERSION + '  -  ' + APP_DATE, W/2, 35, 'B', {al: 'c', sh: false});
+  let y = 48;
+  const para = (s, col='w') => { for (const ln of wrap(s.toUpperCase(), max)) { text(ln, W/2, y, col, {al: 'c', sh: false}); y += 9; } y += 4; };
+  para('A helicopter rescue arcade game in the spirit of the 8-bit classics of the early 1980s. Fly into hostile country, free the prisoners and bring them home alive.');
+  para('Pixel art, font and sound are original, all drawn and synthesized in code. No ads, no tracking. Plays offline once installed.', 'c');
+  text('AUTHORS', W/2, y, 'y', {al: 'c', b: true}); y += 11;
+  para('Idea by Aleksandar Cvetković. Built together by him and Claude (Anthropic).', 'E');
+  const by = H - Math.round(SAFE.b) - 30;
+  button(W/2 - 40, by, 80, 14, 'BACK', () => { state = 'title'; }, {sel: true, col: 'E'});
+}
+
+// ================= FLOW =================
+async function goFull(){
+  try { if (!document.fullscreenElement && document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen({navigationUI: 'hide'}); } catch(e){}
+  try { if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape'); } catch(e){}
+}
+function toggleFull(){ if (document.fullscreenElement) document.exitFullscreen().catch(()=>{}); else goFull(); }
+function startGame(){ initAudio(); ptrs.clear(); if (!cfg.seenHelp) { openHelp('start'); return; } goFull(); newGame(); }
+function pauseGame(){ if (state === 'play') { state = 'paused'; ptrs.clear(); setRotor(0, 8); } }
+function resumeGame(){ if (state === 'paused') { state = 'play'; ptrs.clear(); } }
+function toTitle(){ if (G && state !== 'over') { saveHi(); } state = 'title'; ptrs.clear(); setRotor(0, 8); }
+async function doInstall(){ if (!installEvt) return; installEvt.prompt(); try { await installEvt.userChoice; } catch(e){} installEvt = null; }
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; });
+addEventListener('appinstalled', () => { installEvt = null; });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { pauseGame(); if (AC && AC.state === 'running') AC.suspend(); }
+  else if (AC) AC.resume();
+});
+
+// ================= INPUT =================
+const input = {jx: 0, jy: 0, fire: false, bomb: false};
+const ptrs = new Map(), keys = new Set();
+const toLog = e => ({x: e.clientX*W/innerWidth, y: e.clientY*H/innerHeight});
+function hitBtn(p){ for (let i = BTN.length - 1; i >= 0; i--) { const b = BTN[i]; if (p.x >= b.x - 3 && p.x <= b.x + b.w + 3 && p.y >= b.y - 3 && p.y <= b.y + b.h + 3) return b; } return null; }
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault(); initAudio();
+  const p = toLog(e), b = hitBtn(p);
+  if (b) { SFX.click(); b.act(); return; }
+  if (state !== 'play') return;
+  if (p.x < W/2) ptrs.set(e.pointerId, {role: 'stick', ox: p.x, oy: p.y, x: p.x, y: p.y});
+  else { const df = Math.hypot(p.x - L.fire.x, p.y - L.fire.y)/L.fire.r, db = Math.hypot(p.x - L.bomb.x, p.y - L.bomb.y)/L.bomb.r;
+    ptrs.set(e.pointerId, {role: db < df ? 'bomb' : 'fire', x: p.x, y: p.y}); }
+  try { cv.setPointerCapture(e.pointerId); } catch(_){}
+}, {passive: false});
+cv.addEventListener('pointermove', e => {
+  const t = ptrs.get(e.pointerId); if (!t) return; const p = toLog(e); t.x = p.x; t.y = p.y;
+  if (t.role === 'stick') { const dx = t.x - t.ox, dy = t.y - t.oy, d = Math.hypot(dx, dy), lim = STICK_R*1.3;
+    if (d > lim) { const k = (d - lim)/d; t.ox += dx*k; t.oy += dy*k; } }
+  else { const df = Math.hypot(p.x - L.fire.x, p.y - L.fire.y)/L.fire.r, db = Math.hypot(p.x - L.bomb.x, p.y - L.bomb.y)/L.bomb.r;
+    if (p.x >= W/2) t.role = db < df ? 'bomb' : 'fire'; }
+});
+const endPtr = e => ptrs.delete(e.pointerId);
+cv.addEventListener('pointerup', endPtr); cv.addEventListener('pointercancel', endPtr); cv.addEventListener('lostpointercapture', endPtr);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+const KMAP = {ArrowLeft: 'l', KeyA: 'l', ArrowRight: 'r', KeyD: 'r', ArrowUp: 'u', KeyW: 'u', ArrowDown: 'd', KeyS: 'd',
+  Space: 'fire', KeyJ: 'fire', KeyZ: 'fire', KeyB: 'bomb', KeyK: 'bomb', KeyX: 'bomb'};
+addEventListener('keydown', e => {
+  initAudio();
+  if (state === 'help' && (e.code === 'ArrowRight' || e.code === 'Enter')) { if (helpPage < HELP.length - 1) helpPage++; else closeHelp(); return; }
+  if (state === 'help' && e.code === 'ArrowLeft') { if (helpPage) helpPage--; return; }
+  if ((state === 'help' || state === 'about') && e.code === 'Escape') { if (state === 'help') closeHelp(); else state = 'title'; return; }
+  if (e.code === 'KeyP' || e.code === 'Escape') { if (state === 'play') pauseGame(); else if (state === 'paused') resumeGame(); return; }
+  if (e.code === 'KeyM') { setMute(!cfg.mute); return; }
+  if ((e.code === 'Enter' || e.code === 'Space') && state === 'title') { startGame(); e.preventDefault(); return; }
+  if (e.code === 'Enter' && state === 'over' && G.overT > 1.2) { newGame(); return; }
+  const k = KMAP[e.code]; if (k) { keys.add(k); e.preventDefault(); }
+});
+addEventListener('keyup', e => { const k = KMAP[e.code]; if (k) keys.delete(k); });
+function computeInput(){
+  let jx = 0, jy = 0, fire = keys.has('fire'), bomb = keys.has('bomb');
+  if (keys.has('l')) jx -= 1; if (keys.has('r')) jx += 1; if (keys.has('u')) jy -= 1; if (keys.has('d')) jy += 1;
+  for (const p of ptrs.values()) {
+    if (p.role === 'stick') { let dx = (p.x - p.ox)/STICK_R, dy = (p.y - p.oy)/STICK_R; const d = Math.hypot(dx, dy);
+      if (d > 1) { dx /= d; dy /= d; } if (d < 0.14) { dx = 0; dy = 0; } jx = dx; jy = dy; }
+    else if (p.role === 'fire') fire = true; else if (p.role === 'bomb') bomb = true;
+  }
+  input.jx = clamp(jx, -1, 1); input.jy = clamp(jy, -1, 1); input.fire = fire; input.bomb = bomb;
+}
+
+// ================= SIZE & LOOP =================
+function readSafe(){ const cs = getComputedStyle($('safe')), k = W/innerWidth;
+  SAFE = {l: (parseFloat(cs.paddingLeft) || 0)*k, r: (parseFloat(cs.paddingRight) || 0)*k, t: (parseFloat(cs.paddingTop) || 0)*k, b: (parseFloat(cs.paddingBottom) || 0)*k}; }
+function resize(){
+  const w = innerWidth, h = innerHeight, dpr = Math.min(devicePixelRatio || 1, 3);
+  cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr); cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  W = clamp(Math.round(H*w/h), 300, 520); buf.width = W; buf.height = H;
+  readSafe(); layout();
+  if (G) buildBG(G.skyI);
+  if (h > w) pauseGame();
+}
+addEventListener('resize', resize);
+if (screen.orientation) screen.orientation.addEventListener('change', () => setTimeout(resize, 120));
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.05, Math.max(0, (now - last)/1000)); last = now; T += dt;
+  computeInput();
+  if (state === 'play') update(dt);
+  else if (state === 'over') { G.overT += dt; updFx(dt); }
+  BTN = [];
+  ctx.imageSmoothingEnabled = false;
+  if (state === 'title') renderTitle();
+  else if (state === 'help') renderHelp();
+  else if (state === 'about') renderAbout();
+  else { renderWorld(); renderHUD(); if (state === 'play' && G.phase === 'play') renderControls(); renderOverlay(); }
+  sx.imageSmoothingEnabled = false;
+  sx.drawImage(buf, 0, 0, cv.width, cv.height);
+  requestAnimationFrame(frame);
+}
+buildSprites(); resize();
+requestAnimationFrame(frame);
+if ('serviceWorker' in navigator && location.protocol === 'https:') addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(()=>{}));
+window.__dbg = {get G(){ return G; }, get W(){ return W; }, L, get BTN(){ return BTN; }, input, keys, get state(){ return state; }, startGame, crash: () => crash(), step(dt, n){ for (let i = 0; i < n; i++) { T += dt; computeInput(); if (state === 'play') update(dt); } }};
+</script>
+</body>
+</html>
